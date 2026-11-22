@@ -171,7 +171,12 @@
       stage = 'pay'; render();
       ['bw-fn','bw-ln','bw-em','bw-ph'].forEach((id, i) => { const el = document.getElementById(id); if (el) el.value = [fn,ln,em,ph][i]; });
       elements = stripe.elements({ clientSecret: j.clientSecret });
-      elements.create('payment').mount('#bw-payment');
+      // Wallets first where the guest's device supports them, then card. Unsupported wallets are hidden by Stripe.
+      elements.create('payment', {
+        layout: { type: 'tabs', defaultCollapsed: false },
+        paymentMethodOrder: ['apple_pay', 'google_pay', 'card', 'link'],
+        wallets: { applePay: 'auto', googlePay: 'auto' }
+      }).mount('#bw-payment');
       return;
     }
     const g = guest(); if (!g) return;
