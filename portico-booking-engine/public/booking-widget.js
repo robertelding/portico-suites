@@ -21,7 +21,13 @@
   let days = {}, selIn = null, selOut = null, quote = null, elements = null, stage = 'pick';
   let view = new Date(); view.setDate(1);
   const money = (n) => '£' + Number(n).toFixed(2);
-  const iso = (d) => d.toISOString().slice(0, 10);
+  const pad = (n) => String(n).padStart(2, '0');
+  const iso = (d) => `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}`;
+  const parse = (s) => { const [y, m, d] = s.split('-').map(Number); return new Date(y, m-1, d); };
+  const nice = (s, year) => parse(s).toLocaleDateString('en-GB',
+    Object.assign({ weekday:'short', day:'numeric', month:'short' }, year ? { year:'numeric' } : {})).replace(/,/g, '');
+  const nightsBetween = (a, b) => Math.round((parse(b) - parse(a)) / 864e5);
+  const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
   const esc = (s) => String(s || '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 
   async function loadMonth(d) {
@@ -35,20 +41,33 @@
     days['loaded-'+start] = true;
   }
   function rangeOk(a, b) {
-    for (let d = new Date(a); iso(d) < b; d.setDate(d.getDate()+1)) {
+    for (let d = parse(a); iso(d) < b; d.setDate(d.getDate()+1)) {
       const x = days[iso(d)];
       if (!x || !x.available) return false;
     }
     return true;
   }
-  async function fetchQuote() {
+  let quoteSeq = 0;
+  async function fetchQuote(opts) {
     if (!selIn || !selOut) return;
-    const vc = (document.getElementById('bw-promo') ? document.getElementById('bw-promo').value : '').trim();
-    const r = await fetch(`${API}/api/quote`, { method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({ checkIn: selIn, checkOut: selOut, guests: gCount, voucherCode: vc || undefined }) });
-    const j = await r.json();
-    if (!r.ok) { quote = null; render(notice(j.error || 'Those dates are unavailable.')); return; }
-    quote = j; stage = 'quote'; elements = null; render();
+    opts = opts || {};
+    const seq = ++quoteSeq;                       // a newer request supersedes this one
+    const box = document.getElementById('bw-promo');
+    const vc = opts.noVoucher ? '' : (box ? box.value : '').trim();
+    try {
+      const r = await fetch(`${API}/api/quote`, { method:'POST', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({ checkIn: selIn, checkOut: selOut, guests: gCount, voucherCode: vc || undefined }) });
+      const j = await r.json();
+      if (seq !== quoteSeq) return;
+      if (!r.ok) {
+        // A rejected voucher should not lose the price: requote without it and show why.
+        if (vc) return fetchQuote({ noVoucher: true, note: j.error || 'That voucher code is not valid.' });
+        quote = null; stage = 'pick'; renderSum(notice(j.error || 'Those dates are unavailable.')); return;
+      }
+      quote = j; stage = 'quote'; elements = null; renderSum(opts.note ? notice(opts.note) : '');
+    } catch (e) {
+      if (seq === quoteSeq) renderSum(notice('Live pricing is briefly unreachable — please try again.'));
+    }
   }
 
   let gCount = 2;
@@ -69,7 +88,7 @@
       const booked = past || (info && !info.available);
       let cls = 'day' + (booked ? ' booked' : ' free');
       if (selIn && ds === selIn) cls += ' sel';
-      if (selOut && ds === selOut) cls += ' sel';
+      if (selOut && ds === selOut) cls += ' out';
       if (selIn && selOut && ds > selIn && ds < selOut) cls += ' inr';
       cells += `<div class="${cls}" data-d="${ds}">${d}</div>`;
     }
@@ -77,15 +96,22 @@
       <span class="cal-title">${title}</span>
       <button type="button" data-nav="1" aria-label="Next month">›</button></div>
       <div class="cal-grid">${cells}</div>
-      <p class="bw-hint">Select your arrival night, then your departure day.</p>`;
+      <p class="bw-hint">${hintText()}</p>`;
   }
+
+  function hintText() {
+    if (selIn && selOut) return `${plural(nightsBetween(selIn, selOut), 'night')}: arrive ${nice(selIn)}, depart ${nice(selOut)}. The outlined day is your departure morning.`;
+    if (selIn) return `Arriving ${nice(selIn)} — now select your departure date.`;
+    return 'Select your arrival date, then your departure date.';
+  }
+  const stayText = (nights) => `${plural(nights, 'night')} · ${plural(gCount, 'guest')}`;
 
   function summaryHTML() {
     if (!quote) return `<div class="row"><span>Select dates on the calendar</span><span></span></div>
-      <div class="row"><span>Guests</span><span>${gCount}</span></div>`;
+      <div class="row"><span>Guests</span><span id="bw-ng">${gCount}</span></div>`;
     const q = quote;
     return `
-      <div class="row"><span>${q.checkIn} → ${q.checkOut}</span><span>${q.nights} night${q.nights>1?'s':''} · ${q.guests} guests</span></div>
+      <div class="row"><span>${nice(q.checkIn)} → ${nice(q.checkOut, true)}</span><span id="bw-ng">${stayText(q.nights)}</span></div>
       <div class="row"><span>Accommodation</span><span>${money(q.subtotal)}</span></div>
       <div class="row"><span>Cleaning fee</span><span>${money(q.cleaningFee)}</span></div>
       ${q.tax ? `<div class="row"><span>Taxes</span><span>${money(q.tax)}</span></div>` : ''}
@@ -115,37 +141,70 @@
       <p class="secure-note" style="margin-top:14px">256-bit SSL · Powered by Stripe · Instant confirmation</p></div>`;
   }
 
+  const calCardHTML = () => `${calendarHTML()}
+        <div class="bw-guests"><span>Guests</span>
+          <div class="guest-counter"><button type="button" data-g="-1" aria-label="Fewer guests">−</button><b id="bw-g">${gCount}</b><button type="button" data-g="1" aria-label="More guests">+</button></div></div>`;
+  const FIELDS = ['bw-fn', 'bw-ln', 'bw-em', 'bw-ph'];
+
   function render(extra) {
     app.innerHTML = `<div class="bw-cols">
-      <div class="bw-cal checkout-card">${calendarHTML()}
-        <div class="bw-guests"><span>Guests</span>
-          <div class="guest-counter"><button type="button" data-g="-1" aria-label="Fewer guests">−</button><b id="bw-g">${gCount}</b><button type="button" data-g="1" aria-label="More guests">+</button></div></div>
-      </div>
+      <div class="bw-cal checkout-card">${calCardHTML()}</div>
       <div class="checkout-card bw-sum">${summaryHTML()}${formHTML()}${extra || ''}</div>
     </div>`;
-    wire();
+    wireCal(); wireSum();
+  }
+  function renderCal() {
+    const c = app.querySelector('.bw-cal'); if (!c) return render();
+    c.innerHTML = calCardHTML(); wireCal();
+  }
+  // Redraws the price/details card only, keeping anything the guest has typed.
+  function renderSum(extra) {
+    const c = app.querySelector('.bw-sum'); if (!c) return render(extra);
+    const typed = FIELDS.map(v);
+    c.innerHTML = summaryHTML() + formHTML() + (extra || '');
+    FIELDS.forEach((id, i) => { const el = document.getElementById(id); if (el) el.value = typed[i]; });
+    wireSum();
   }
 
-  function wire() {
+  function wireCal() {
     app.querySelectorAll('[data-nav]').forEach(b => b.onclick = async () => {
       view.setMonth(view.getMonth() + parseInt(b.dataset.nav));
-      await loadMonth(view); render();
+      await loadMonth(view); renderCal();
     });
     app.querySelectorAll('.day.free').forEach(el => el.onclick = () => pick(el.dataset.d));
-    app.querySelectorAll('[data-g]').forEach(b => b.onclick = () => {
-      gCount = Math.min(10, Math.max(1, gCount + parseInt(b.dataset.g)));
-      quote ? fetchQuote() : render();
-    });
-    const ap = document.getElementById('bw-apply'); if (ap) ap.onclick = fetchQuote;
+    app.querySelectorAll('[data-g]').forEach(b => b.onclick = () => setGuests(gCount + parseInt(b.dataset.g)));
+  }
+  function wireSum() {
+    const ap = document.getElementById('bw-apply'); if (ap) ap.onclick = () => fetchQuote();
     const pr = document.getElementById('bw-promo'); if (pr) pr.onkeydown = e => { if (e.key === 'Enter') fetchQuote(); };
     const go = document.getElementById('bw-go'); if (go) go.onclick = proceed;
   }
 
+  // Guest count: the number changes at once (the +/− buttons are never redrawn
+  // mid-click); the price is refreshed a moment later. Kept in step with the
+  // counter in the search bar at the top of the page.
+  let guestTimer = null;
+  function setGuests(n) {
+    n = Math.min(10, Math.max(1, parseInt(n, 10) || gCount));
+    if (n === gCount) return;
+    gCount = n;
+    const g = document.getElementById('bw-g'); if (g) g.textContent = gCount;
+    const ng = document.getElementById('bw-ng'); if (ng) ng.textContent = quote ? stayText(quote.nights) : gCount;
+    const hero = document.getElementById('guestCount');
+    if (hero) { hero.textContent = plural(gCount, 'guest'); if (typeof window.guests === 'number') window.guests = gCount; }
+    clearTimeout(guestTimer);
+    if (selIn && selOut) guestTimer = setTimeout(fetchQuote, 400);
+  }
+  const heroCounter = document.querySelector('.search-bar .guest-counter');
+  if (heroCounter) heroCounter.addEventListener('click', () => setTimeout(() => {
+    const gc = document.getElementById('guestCount'); if (gc) setGuests(parseInt(gc.textContent, 10));
+  }, 0));
+
   function pick(ds) {
-    if (!selIn || (selIn && selOut)) { selIn = ds; selOut = null; quote = null; stage = 'pick'; render(); return; }
-    if (ds <= selIn) { selIn = ds; render(); return; }
-    if (!rangeOk(selIn, ds)) { selIn = ds; selOut = null; render(notice('That range includes a booked night — pick a fresh arrival date.')); return; }
-    selOut = ds; render(); fetchQuote();
+    const fresh = (extra) => { selIn = ds; selOut = null; quote = null; stage = 'pick'; quoteSeq++; renderCal(); renderSum(extra); };
+    if (!selIn || selOut || ds <= selIn) return fresh();
+    if (!rangeOk(selIn, ds)) return fresh(notice('That range includes a booked night — pick a fresh arrival date.'));
+    selOut = ds; renderCal(); fetchQuote();
   }
 
   function guest() {
@@ -167,9 +226,7 @@
       const j = await r.json();
       if (j.free) return reserve(null, btn);
       if (!r.ok || !j.clientSecret) { btn.disabled = false; btn.textContent = 'Continue to Secure Payment'; return msg(j.error || 'Could not start payment.'); }
-      const fn = v('bw-fn'), ln = v('bw-ln'), em = v('bw-em'), ph = v('bw-ph');
-      stage = 'pay'; render();
-      ['bw-fn','bw-ln','bw-em','bw-ph'].forEach((id, i) => { const el = document.getElementById(id); if (el) el.value = [fn,ln,em,ph][i]; });
+      stage = 'pay'; renderSum();
       elements = stripe.elements({ clientSecret: j.clientSecret });
       // Wallets first where the guest's device supports them, then card. Unsupported wallets are hidden by Stripe.
       elements.create('payment', {
@@ -205,7 +262,7 @@
     if (!ci || !co || !ci.value || !co.value || co.value <= ci.value) return;
     const gc = document.getElementById('guestCount');
     if (gc) gCount = Math.min(10, Math.max(1, parseInt(gc.textContent) || 2));
-    selIn = ci.value; selOut = co.value; view = new Date(selIn); view.setDate(1);
+    selIn = ci.value; selOut = co.value; quote = null; stage = 'pick'; view = parse(selIn); view.setDate(1);
     loadMonth(view).then(() => {
       if (!rangeOk(selIn, selOut)) { selOut = null; render(notice('Some of those nights are booked — pick alternatives on the calendar.')); }
       else { render(); fetchQuote(); }
@@ -215,7 +272,7 @@
   if (sb) sb.addEventListener('submit', () => setTimeout(heroSync, 50));
 
   loadMonth(view).then(() => { const n = new Date(view); n.setMonth(n.getMonth()+1); return loadMonth(n); })
-    .then(render)
+    .then(() => render())
     .catch(() => { const f = app.querySelector('.bw-fallback-note'); if (f) f.insertAdjacentHTML('beforeend',
       '<p style="color:#a04b3a;font-size:13px">Live availability is briefly unreachable — please use the phone or email above.</p>'); });
 })();
