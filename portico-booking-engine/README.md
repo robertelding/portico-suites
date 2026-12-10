@@ -92,6 +92,12 @@ in the CMS Vouchers panel and verified by lib/vouchers.js with VOUCHER_SECRET.
 100% codes create comp bookings with no payment (admin alert fires). No storage:
 codes are private + expiry-bound; rotate VOUCHER_SECRET to revoke everything.
 
+Named, use-limited codes (a plain word instead of a signed string) are set in the
+NAMED_VOUCHERS env var on Render as CODE:PCT:MAXUSES, comma-separated (PCT 1-99).
+Uses are counted from succeeded Stripe payments carrying the code, so no storage
+is needed. Keep the codes out of this repo — it is public. Remove the entry to
+withdraw a code.
+
 ## Meta Ads drivers
 
 Campaign creation from the CMS supports two drivers (META_DRIVER):

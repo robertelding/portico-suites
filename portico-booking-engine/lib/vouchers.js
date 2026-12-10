@@ -32,4 +32,25 @@ function verifyVoucher(code, secret) {
   return { label, pct };
 }
 
-module.exports = { verifyVoucher, sig };
+/**
+ * Named codes with a use limit — plain memorable words rather than signed strings.
+ * Defined in the NAMED_VOUCHERS env var (never in this public repo):
+ *   NAMED_VOUCHERS=CODE:PCT:MAXUSES[,CODE:PCT:MAXUSES…]
+ * PCT is 1–99 so every use leaves a Stripe payment; the server counts those
+ * payments to enforce MAXUSES (no storage needed).
+ * Returns { label, pct, maxUses } or null.
+ */
+function findNamedVoucher(code, spec) {
+  const want = String(code || '').trim().toUpperCase();
+  if (!want || !spec) return null;
+  for (const entry of String(spec).split(',')) {
+    const m = entry.trim().toUpperCase().match(/^([A-Z0-9]{2,16}):(\d{1,2}):(\d{1,6})$/);
+    if (!m || m[1] !== want) continue;
+    const pct = parseInt(m[2], 10), maxUses = parseInt(m[3], 10);
+    if (pct < 1 || maxUses < 1) return null;
+    return { label: m[1], pct, maxUses };
+  }
+  return null;
+}
+
+module.exports = { verifyVoucher, findNamedVoucher, sig };

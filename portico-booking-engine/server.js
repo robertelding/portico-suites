@@ -13,7 +13,7 @@ const express = require('express');
 const crypto = require('crypto');
 const Stripe = require('stripe');
 const { getProperty, getCalendar, createReservation, setReservationNote } = require('./lib/hospitable');
-const { verifyVoucher } = require('./lib/vouchers');
+const { verifyVoucher, findNamedVoucher } = require('./lib/vouchers');
 
 const stripe = Stripe(process.env.STRIPE_SECRET_KEY);
 const app = express();
@@ -104,6 +104,36 @@ const MAX_GUESTS = 10;
 const CLEANING_FEE = 150;     // move to env/Hospitable fees once confirmed
 const TAX_PCT = 0;            // UK: set if registered / local taxes apply
 
+/* Vouchers: signed codes (CMS Vouchers panel) or named, use-limited codes
+   (NAMED_VOUCHERS env). A named code's uses are the paid bookings that carry
+   it in Stripe; payments seen by this process are added on top because
+   Stripe's search index can lag a minute behind. */
+const namedPaid = new Map();                      // code → Set of paid PaymentIntent ids
+function noteNamedUse(code, intentId) {
+  if (!namedPaid.has(code)) namedPaid.set(code, new Set());
+  namedPaid.get(code).add(intentId);
+}
+async function namedUses(code) {                  // code is [A-Z0-9] only (validated by findNamedVoucher)
+  const ids = new Set(namedPaid.get(code) || []);
+  let page;
+  do {
+    const r = await stripe.paymentIntents.search({
+      query: `metadata['voucher']:'${code}' AND status:'succeeded'`, limit: 100, ...(page ? { page } : {}) });
+    r.data.filter(p => p.metadata?.source === BOOKING_SOURCE).forEach(p => ids.add(p.id));
+    page = r.has_more ? r.next_page : null;
+  } while (page);
+  return ids.size;
+}
+async function resolveVoucher(code) {
+  const named = findNamedVoucher(code, process.env.NAMED_VOUCHERS);
+  if (named) {
+    if (await namedUses(named.label) >= named.maxUses) return { error: 'That voucher code has already been used' };
+    return { voucher: { label: named.label, pct: named.pct } };
+  }
+  const voucher = verifyVoucher(code, process.env.VOUCHER_SECRET);
+  return voucher ? { voucher } : { error: 'That voucher code is not valid or has expired' };
+}
+
 app.post('/api/quote', async (req, res) => {
   try {
     const { checkIn, checkOut, addons = [], voucherCode } = req.body;
@@ -129,8 +159,9 @@ app.post('/api/quote', async (req, res) => {
     const addonItems = addons.filter(a => ADDONS[a]).map(a => ({ code: a, ...ADDONS[a] }));
     const addonTotal = addonItems.reduce((s, a) => s + a.amount, 0);
     const tax = Math.round(subtotal * TAX_PCT) / 100;
-    const voucher = voucherCode ? verifyVoucher(voucherCode, process.env.VOUCHER_SECRET) : null;
-    if (voucherCode && !voucher) return res.status(400).json({ error: 'That voucher code is not valid or has expired' });
+    const resolved = voucherCode ? await resolveVoucher(voucherCode) : {};
+    if (resolved.error) return res.status(400).json({ error: resolved.error });
+    const voucher = resolved.voucher || null;
     const preTotal = Math.round((subtotal + CLEANING_FEE + addonTotal + tax) * 100) / 100;
     const discount = voucher ? Math.round(preTotal * voucher.pct) / 100 : 0;
     const total = Math.round((preTotal - discount) * 100) / 100;
@@ -171,6 +202,11 @@ app.post('/api/payments/intent', async (req, res) => {
     const nights = days.filter(d => d.date >= q.checkIn && d.date < q.checkOut);
     if (nights.length !== q.nights || nights.some(d => !d.available))
       return res.status(409).json({ error: 'Those dates have just been booked — please choose different dates' });
+
+    // Use-limited voucher: re-check the count right before taking payment.
+    const named = q.voucher && findNamedVoucher(q.voucher.code, process.env.NAMED_VOUCHERS);
+    if (named && await namedUses(named.label) >= named.maxUses)
+      return res.status(409).json({ error: 'That voucher code has already been used — please reprice without it' });
 
     // Same quote + same guest details → same Customer and PaymentIntent (no duplicates on double-click).
     const idem = crypto.createHash('sha256').update(`${quoteId}|${JSON.stringify(guest)}`).digest('hex');
@@ -217,6 +253,7 @@ async function doFulfil(intentId) {
   const m = intent.metadata || {};
   if (m.source !== BOOKING_SOURCE) return { skipped: true };        // not a booking payment
   if (intent.status !== 'succeeded') return { unpaid: true };
+  if (findNamedVoucher(m.voucher, process.env.NAMED_VOUCHERS)) noteNamedUse(m.voucher, intentId);
   if (m.reservation_id) return { reservationId: m.reservation_id };
 
   const reservation = await createReservation({
